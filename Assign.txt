@@ -1,0 +1,528 @@
+
+1. Create a Dockerfile for a Custom Logging Container
+	•	Inside the container:
+	•	Install cron
+	•	Create a cron job that writes the time to a log file every minute
+	•	Mount a volume at /var/logs/ to persist logs
+
+
+
+
+>  mkdir logger && cd logger (create directory)
+
+a). Create the logging script
+
+
+> vi log_time.sh
+
+#!/bin/sh
+set -eu
+echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') $(hostname) tick" >> /var/logs/time.log
+
+
+> chmod +x log_time.sh
+
+
+b). Create the cron job definition
+
+We’ll use /etc/cron.d style (requires a user field, and the file must end with a newline).
+
+> vi log-time
+
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+* * * * * root /usr/local/bin/log_time.sh
+
+
+
+c). Dockerfile (Amazon Linux 2023 base)
+
+>  vi Dockerfile
+
+FROM amazonlinux:2023
+
+# Install cron (cronie) and clean up cache
+RUN dnf -y update && \
+    dnf -y install cronie tzdata && \
+    dnf clean all && rm -rf /var/cache/dnf
+
+# Create the logs directory and mark it as a volume
+RUN mkdir -p /var/logs
+VOLUME ["/var/logs"]
+
+# Copy the script and cron entry
+COPY log_time.sh /usr/local/bin/log_time.sh
+RUN chmod +x /usr/local/bin/log_time.sh
+
+# /etc/cron.d file must be owned by root and 0644
+COPY log-time /etc/cron.d/log-time
+RUN chmod 0644 /etc/cron.d/log-time
+
+# Run cron in the foreground so the container stays alive
+CMD ["crond", "-n"]
+
+
+Notes:
+
+cronie provides crond on RHEL/AL2023 family images.
+
+VOLUME ["/var/logs"] declares the mount point for persistence.
+
+CMD ["crond", "-n"] keeps cron in the foreground (PID 1).
+
+d) Build the image
+
+>  docker build -t custom-logger:latest .
+
+e) Run the container with a bind-mounted host directory
+
+Create a host directory to persist logs and run the container:
+
+>  mkdir -p ~/logs
+
+>  docker run -d --name logger \
+  -v ~/logs:/var/logs \
+  --restart unless-stopped \
+  custom-logger:latest
+
+
+The host file ~/logs/time.log will be appended to every minute.
+
+f) Verify it’s working
+
+Give it ~60–90 seconds, then:
+
+# On the host
+
+>  ls -l ~/logs
+>  tail -n 5 ~/logs/time.log
+
+# Or from inside the container
+>  docker exec -it logger sh 
+
+>  ls -l /var/logs && tail -n 5 /var/logs/time.log'
+
+
+Expected time.log lines (example):
+
+2025-08-25T07:31:00Z 0a1b2c3d4e5f tick
+2025-08-25T07:32:00Z 0a1b2c3d4e5f tick
+
+
+2. Set Up Nginx
+	•	Mount a local HTML file (index.html) using a Docker volume
+	•	Expose port 8080 and check that Nginx serves your content
+
+
+
+
+a) Create the host folder and index.html
+
+Pick a place (I’ll use /home/ec2-user/nginx-test/html):
+
+>  mkdir -p /home/ec2-user/nginx-test/html
+
+>  vi index.html
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Nginx Docker Test</title>
+</head>
+<body>
+  <h1>Hello Hello this is Darshan testing Nginx on Docker (port 8080)</h1>
+  <p>Served from host path: /home/ec2-user/nginx-test/html/index.html</p>
+</body>
+</html>
+
+
+
+Set readable permissions:
+
+>  chmod 644 /home/ec2-user/nginx-test/htmll
+
+>  ls -l /home/ec2-user/nginx-test/html
+
+
+2) Run Nginx and mount the directory (recommended)
+
+This maps your host directory to Nginx’s webroot and exposes host port 8080:
+
+>  docker run -d \
+  --name nginx-test \
+  -p 8080:80 \
+  -v /home/ec2-user/nginx_test/html:/usr/share/nginx/html:ro \
+  --restart unless-stopped \
+  nginx:alpine
+
+
+Explanation of flags:
+
+-d run detached (background).
+
+--name nginx-test container name.
+
+-p 8080:80 map host port 8080 → container port 80.
+
+-v hostdir:/usr/share/nginx/html:ro mount host dir read-only into container root.
+
+--restart unless-stopped optional: keep container running across reboots.
+
+
+
+google :  http://host ip:8080
+
+
+
+3. Add Fluentd to Collect Logs
+	•	Use fluent/fluentd image
+	•	Configure it to:
+	•	Read logs from the volume shared with your custom Alpine container
+	•	Print those logs to stdout
+
+
+Create Fluentd Config
+
+Fluentd needs a config to tail the log file.
+
+a).Create a config directory:
+
+>  mkdir -p /home/ec2-user/fluentd
+
+
+Create fluent.conf:
+
+>  vi fluent.conf
+
+<source>
+  @type tail
+  path /var/logs/time.log
+  pos_file /fluentd/log/time.pos
+  tag time.log
+  format none
+</source>
+<match **>
+  @type stdout
+</match>
+
+
+
+👉 Explanation:
+
+@type tail → read new lines from /var/logs/time.log
+
+pos_file → checkpoint file so Fluentd doesn’t re-read old lines
+
+@type stdout → print logs to Fluentd container’s stdout
+
+b). Run Fluentd Container
+
+Run it with both the log directory and the config mounted:
+
+>  docker run -d --name fluentd \
+  -v home/logs:/var/logs \
+  -v home/fluentd:/fluentd/etc \
+  fluent/fluentd:latest \
+  -c /fluentd/etc/fluent.conf
+
+c). Verify
+
+Check running containers:
+
+>  docker ps
+
+
+d). Check Fluentd logs:
+
+>  docker logs -f fluentd
+
+
+Result: You should see something like:
+
+2025-08-25 12:31:00 +0000 [info]: #0 following tail of /var/logs/time.log
+time.log:2025-08-25 12:32:00
+time.log:2025-08-25 12:33:00
+
+
+✅ Final Result:
+
+Logger writes to /var/logs/time.log (mounted to home/logs)
+
+Fluentd tails that file and prints each log line to stdout
+
+You can see the collected logs with docker logs -f fluentd
+
+
+4. Docker Networking
+	•	Create a custom bridge network
+	•	Connect all containers to it
+	•	Ensure Nginx and Fluentd can talk to other containers via container names 
+
+
+a). Create a network
+
+>  docker network create mynetwork
+
+
+Check:
+
+> docker network ls
+
+You should see mynetwork listed.
+
+b).  Start Logger Container on the Network
+
+> docker network connect mynetwork logger
+
+c).  Start Fluentd Container on the Network
+
+> docker network connect mynetwork fluentd
+
+d). Start Nginx on the Network
+
+> docker network connect mynetwork nginx
+
+e) .Verify Connectivity
+
+1. Access Nginx from host
+curl http://localhost:8080
+
+Should show your HTML message.
+
+2. Exec into Nginx and ping other containers
+docker exec -it nginx sh
+ping logger
+ping fluentd
+
+You should see successful responses (containers are discoverable by name inside the network).
+
+3. Check Fluentd logs
+
+> docker logs -f fluentd
+
+You’ll see timestamp logs from logger.
+
+✅ Final State:
+
+mynetwork is a shared bridge network.
+
+logger, fluentd, and nginx all run inside it.
+
+They can talk via container names (logger, fluentd, nginx).
+
+Nginx is accessible externally at http://localhost:8080
+.
+
+Fluentd continues printing logs from logger
+
+
+5. Logging Validation
+	•	Check that your cron job logs are:
+	•	Written to volume
+	•	Picked up by Fluentd
+
+a).  Check Logs on the Host (Volume)
+
+Since we mounted the host folder (home/ec2-user/logs:/var/logs) into the logger container:
+
+ls -l home/ec2-user/logs
+
+
+You should see a file like time.log.
+
+View the log content:
+
+cat home/ec2-user/logs/time.log
+
+
+✅ You should see lines like:
+
+Mon Aug 25 12:01:00 UTC 2025
+Mon Aug 25 12:02:00 UTC 2025
+...
+
+
+That confirms the cron job is writing logs to the mounted volume.
+
+b).  Check Fluentd Container is Reading Logs
+
+Fluentd was configured (via fluent.conf) to tail /var/logs/time.log.
+
+View its logs:
+
+> docker logs -f fluentd
+
+✅ You should see the same timestamps printed to stdout (coming from the shared file).
+
+
+c).  Confirm Networking (Optional Check)
+
+Since all containers are in the same mynetwork, you can exec into Fluentd and check the file directly:
+
+docker exec -it fluentd sh
+cat /var/logs/time.log
+
+✅ The file should exist and contain the cron timestamps.
+
+
+d).  End-to-End Validation
+
+Logger container writes cron logs every minute into /var/logs/time.log.
+
+Volume syncs this file to host (home/ec2-user/logs/time.log).
+
+Fluentd container tails the same file (/var/logs/time.log) and outputs to stdout.
+
+So you should see the same log in three places:
+
+Inside the logger container
+
+On the host machine (home/ec2-user/logs/time.log)
+
+In Fluentd’s stdout (docker logs -f fluentd)
+
+✅ With this, your logging pipeline is fully validated.	•	Printed to stdout
+
+
+6. Clean Restart Test
+	•	Stop and remove all containers
+	•	Start again
+	•	Ensure:
+	•	Logs are still there (volume works)
+	•	Cron restarts
+	•	Nginx still serves HTML
+
+
+
+a).  Stop and Remove All Containers
+
+List running containers:
+
+> docker ps
+
+
+Stop all:
+
+> docker stop logger fluentd nginx
+
+
+Remove all:
+
+> docker rm logger fluentd nginx
+
+b).  Verify Logs Still Exist on Host
+
+Check the mounted host folder (home/ec2-user/logs) where logs were written:
+
+> ls -l /home/ec2-user/logs
+> cat /home/ec2-user/logs/time.log
+
+✅ You should still see the timestamps written earlier (before stopping containers).
+This confirms that the logs persist outside the container.
+
+
+c).  Restart Containers
+
+
+Start logger:
+
+> docker run -d --name logger \
+  --network mynetwork \
+  -v /home/ec2-user/logs:/var/logs \
+  logger
+
+
+Start Fluentd:
+
+> docker run -d --name fluentd \
+  --network mynetwork \
+  -v /home/ec2-user/logs:/var/logs \
+  -v /home/ec2-user/fluentd/fluent.conf:/fluentd/etc/fluent.conf \
+  fluent/fluentd -c /fluentd/etc/fluent.conf
+
+
+Start Nginx:
+
+> docker run -d --name nginx \
+  --network mynetwork \
+  -p 8080:80 \
+  -v home/ec2-user/nginx-test/html/index.html:/usr/share/nginx/html/index.html:ro \
+  nginx:alpine
+
+d).  Validate Again
+
+Check logs file persists:
+
+> cat /home/ec2-user//logs/time.log
+
+
+✅ Old timestamps should still be there.
+
+Check new logs are being appended:
+
+> sleep 65
+> tail -n 5 /home/ec2-user/logs/time.log
+
+
+✅ New timestamps should appear.
+
+Check Fluentd stdout:
+
+> docker logs -f fluentd
+
+
+✅ Fluentd should still be tailing the same file and printing new log lines.
+
+✨ Conclusion
+Even after a clean restart, because we mounted /home/ec2-user//logs as a persistent volume, logs survived container removal. New logs continue to be written and picked up by Fluentd.
+
+
+
+
+7. Limit CPU and memory usage for each container
+
+
+a).  Limit logger container
+
+> docker update --cpus="0.5" --memory="128m" --memory-swap="128m" logger
+
+b). Limit nginx container
+
+> docker update --cpus="1.0" --memory="256m" --memory-swap="256m" nginx
+
+c).  Limit fluentd container
+
+> docker update --cpus="1.0" --memory="256m" --memory-swap="256m" fluentd
+
+
+d). Verify Limits
+
+> docker stats
+
+> docker inspect logger 
+> docker inspect nginx 
+> docker inspect fluentd 
+
+
+FINAL STEP:
+
+1. check http://host ip:8080  (for nginx)
+
+2. check logs for fluentd
+
+>  docker logs fluentd
+
+3. check for memory and CPU limit 
+
+
+
+
+
+
+
+
+
+
+
